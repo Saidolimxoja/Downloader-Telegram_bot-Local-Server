@@ -14,6 +14,10 @@ import { YtdlpService } from '../ytdlp/ytdlp.service';
 import { PremiumService } from '../premium/premium.service';
 import { VideoInfoDto } from './dto/video-info.dto';
 
+/** Лимит Telegram на количество элементов в одном альбоме */
+const MEDIA_GROUP_MAX_ITEMS = 10;
+const PHOTO_CAPTION_TITLE = 'Фото';
+
 /**
  * 📦 ОБЩИЙ СЛОЙ ВЫДАЧИ ФАЙЛОВ
  *
@@ -97,6 +101,40 @@ export class MediaDeliveryService {
     }));
 
     await this.bot.api.sendMediaGroup(chatId, mediaGroup);
+  }
+
+  /**
+   * Отправить картинки с диска: одну — фото, несколько — альбомы по 10 штук.
+   * Подпись ставится только на первое фото.
+   */
+  async sendPhotosFromDisk(chatId: number, filepaths: string[]): Promise<void> {
+    const caption = this.buildCaption(PHOTO_CAPTION_TITLE);
+
+    if (filepaths.length === 1) {
+      await this.bot.api.sendPhoto(chatId, new InputFile(filepaths[0]), {
+        caption,
+      });
+      return;
+    }
+
+    for (let i = 0; i < filepaths.length; i += MEDIA_GROUP_MAX_ITEMS) {
+      const chunk = filepaths.slice(i, i + MEDIA_GROUP_MAX_ITEMS);
+
+      // Последний хвост из одной картинки Telegram как альбом не принимает
+      if (chunk.length === 1) {
+        await this.bot.api.sendPhoto(chatId, new InputFile(chunk[0]));
+        continue;
+      }
+
+      await this.bot.api.sendMediaGroup(
+        chatId,
+        chunk.map((filepath, index) => ({
+          type: 'photo' as const,
+          media: new InputFile(filepath),
+          caption: i === 0 && index === 0 ? caption : undefined,
+        })),
+      );
+    }
   }
 
   /**

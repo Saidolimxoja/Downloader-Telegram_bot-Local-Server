@@ -6,6 +6,7 @@ import { Queue } from 'bullmq';
 import { Bot, Context } from 'grammy';
 import { TELEGRAM_BOT } from '../telegram/telegram.module';
 import { YtdlpService } from '../ytdlp/ytdlp.service';
+import { GalleryDlService } from '../ytdlp/gallery-dl.service';
 import { CacheService } from '../cache/cache.service';
 import { VideoSessionService } from './video-session/video-session.service';
 import { MediaDeliveryService } from './media-delivery.service';
@@ -16,6 +17,11 @@ import {
   DOWNLOAD_QUEUE,
   DownloadJobData,
 } from './interfaces/download-job.interface';
+
+/** Текст ошибки yt-dlp для постов, где нет видео, только картинки */
+const NO_VIDEO_FORMATS_MARKER = 'no video formats found';
+const INSTAGRAM_PHOTOS_FAILED_MESSAGE =
+  '❌ Не удалось скачать фото из этого поста.\nВозможно, аккаунт закрыт или ссылка неверна.';
 
 /**
  * 🔍 РАЗБОР ССЫЛКИ (сторона воркера)
@@ -36,6 +42,7 @@ export class AnalysisService {
     @Inject(TELEGRAM_BOT) private readonly bot: Bot<Context>,
     @InjectQueue(DOWNLOAD_QUEUE) private readonly downloadQueue: Queue,
     private readonly ytdlpService: YtdlpService,
+    private readonly galleryDlService: GalleryDlService,
     private readonly cacheService: CacheService,
     private readonly videoSessionService: VideoSessionService,
     private readonly media: MediaDeliveryService,
@@ -71,6 +78,12 @@ export class AnalysisService {
 
       await this.showQualityKeyboard(data, sessionId, info, isYouTube);
     } catch (error: any) {
+      // yt-dlp не умеет фото-посты Instagram — отдаём их gallery-dl
+      if (this.isInstagramPhotoPost(url, error)) {
+        await this.deliverInstagramPhotos(data, userId);
+        return;
+      }
+
       await this.media.editMessage(
         chatId,
         progressMsgId,
@@ -185,6 +198,50 @@ export class AnalysisService {
         reply_markup: built.keyboard,
       })
       .catch(() => {});
+  }
+
+  // ==================== ФОТО INSTAGRAM ====================
+
+  private isInstagramPhotoPost(url: string, error: Error): boolean {
+    return (
+      url.includes('instagram.com') &&
+      (error.message || '').toLowerCase().includes(NO_VIDEO_FORMATS_MARKER)
+    );
+  }
+
+  /** Скачать картинки поста через gallery-dl и отправить пользователю */
+  private async deliverInstagramPhotos(
+    data: AnalyzeJobData,
+    userId: bigint,
+  ): Promise<void> {
+    const { chatId, url, progressMsgId } = data;
+    let downloadDir: string | null = null;
+
+    try {
+      const { dir, files } = await this.galleryDlService.downloadImages(url);
+      downloadDir = dir;
+
+      if (files.length === 0) {
+        throw new Error('gallery-dl не вернул ни одной картинки');
+      }
+
+      await this.media.sendPhotosFromDisk(chatId, files);
+      await this.media.deleteMessage(chatId, progressMsgId);
+      await this.media.registerDownload(chatId, userId);
+    } catch (error: any) {
+      await this.media.editMessage(
+        chatId,
+        progressMsgId,
+        INSTAGRAM_PHOTOS_FAILED_MESSAGE,
+      );
+      this.logger.warn(
+        `⚠️ Фото Instagram ${url}: ${error.message?.substring(0, 200)}`,
+      );
+    } finally {
+      if (downloadDir) {
+        await this.galleryDlService.removeDir(downloadDir);
+      }
+    }
   }
 
   // ==================== ОШИБКИ ====================
