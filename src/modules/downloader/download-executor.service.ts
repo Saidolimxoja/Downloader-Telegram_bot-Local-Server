@@ -38,6 +38,15 @@ const IOS_FRIENDLY_FORMAT =
   'bestvideo[vcodec^=avc1]+bestaudio/' +
   'bestvideo+bestaudio/best';
 
+/**
+ * Селектор для YouTube Shorts: без 'best' в начале, потому что готовый
+ * муксированный файл у YouTube бывает только в 360p.
+ */
+const SHORTS_FORMAT =
+  'bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/' +
+  'bestvideo[vcodec^=avc1]+bestaudio/' +
+  'bestvideo+bestaudio/best';
+
 /** Ошибка, при которой повторять задачу бессмысленно */
 class PermanentDownloadError extends Error {}
 
@@ -177,7 +186,7 @@ export class DownloadExecutorService {
       userId,
       info,
       sourceUrl: info.url,
-      ytdlpFormat: IOS_FRIENDLY_FORMAT,
+      ytdlpFormat: data.isInstagram ? IOS_FRIENDLY_FORMAT : SHORTS_FORMAT,
       cacheFormatId: DownloaderService.DIRECT_FORMAT_ID,
       cacheResolution: DownloaderService.DIRECT_RESOLUTION,
       isAudio: false,
