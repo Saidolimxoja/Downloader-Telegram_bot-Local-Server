@@ -39,7 +39,9 @@ RUN apk add --no-cache \
 ENV VIRTUAL_ENV=/opt/venv
 RUN python3 -m venv $VIRTUAL_ENV
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
-RUN pip3 install --no-cache-dir --upgrade yt-dlp gallery-dl
+# [default] добавляет yt-dlp-ejs — скрипты для JS-проверок YouTube.
+# Без них YouTube обрывает скачивание с HTTP 403.
+RUN pip3 install --no-cache-dir --upgrade "yt-dlp[default]" gallery-dl
 
 WORKDIR /app
 

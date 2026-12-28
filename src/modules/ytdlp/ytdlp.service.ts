@@ -10,6 +10,12 @@ import { VideoInfoDto, FormatDto } from '../downloader/dto/video-info.dto';
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * YouTube требует решать JS-проверки, иначе отдаёт HTTP 403 при скачивании.
+ * yt-dlp по умолчанию ищет только deno, а в образе есть node — включаем его.
+ */
+const JS_RUNTIME_ARGS = ['--js-runtimes', 'node'];
+
 @Injectable()
 export class YtdlpService implements OnModuleInit {
   private readonly logger = new Logger(YtdlpService.name);
@@ -87,6 +93,7 @@ export class YtdlpService implements OnModuleInit {
         '--dump-single-json',
         '--no-playlist',
         '--no-warnings',
+        ...JS_RUNTIME_ARGS,
         '--socket-timeout',
         '10',
         url,
@@ -357,6 +364,7 @@ export class YtdlpService implements OnModuleInit {
         url,
         '--no-playlist',
         '--no-mtime',
+        ...JS_RUNTIME_ARGS,
         '--restrict-filenames',
         '--output',
         `${outputPathBase}.%(ext)s`,
