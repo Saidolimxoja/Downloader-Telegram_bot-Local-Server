@@ -2,6 +2,7 @@ import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
+import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
 import { existsSync } from 'fs';
 import * as os from 'os';
@@ -13,14 +14,30 @@ const execFileAsync = promisify(execFile);
 /**
  * YouTube требует решать JS-проверки, иначе отдаёт HTTP 403 при скачивании.
  * yt-dlp по умолчанию ищет только deno, а в образе есть node — включаем его.
+ *
+ * Клиент visionos отключён: его ссылки периодически отвечают 403
+ * (https://github.com/yt-dlp/yt-dlp/issues/18323).
  */
-const JS_RUNTIME_ARGS = ['--js-runtimes', 'node'];
+const YOUTUBE_ARGS = [
+  '--js-runtimes',
+  'node',
+  '--extractor-args',
+  'youtube:player_client=default,-visionos',
+];
+
+const YOUTUBE_EXTRACTOR = 'Youtube';
+
+/** Ссылки YouTube живут около 6 часов — берём анализ с большим запасом */
+const ANALYSIS_MAX_AGE_MS = 60 * 60 * 1000;
+
+const DOWNLOAD_FAILED_MESSAGE = 'Ошибка при скачивании файла';
 
 @Injectable()
 export class YtdlpService implements OnModuleInit {
   private readonly logger = new Logger(YtdlpService.name);
   private readonly ytdlpPath: string;
   private readonly cookiesPath: string;
+  private readonly downloadsDir: string;
   private readonly analyzeTimeoutMs: number;
   private readonly downloadTimeoutMs: number;
 
@@ -34,6 +51,8 @@ export class YtdlpService implements OnModuleInit {
     this.ytdlpPath = this.config.get<string>('YTDLP_PATH') || 'yt-dlp';
     this.cookiesPath =
       this.config.get<string>('COOKIES_PATH') || './youtube_cookies.txt';
+    this.downloadsDir =
+      this.config.get<string>('DOWNLOADS_DIR') || './downloads';
 
     // Таймауты были зашиты числами в коде. Под нагрузкой их приходится
     // крутить (медленный канал, тяжёлые ролики) — теперь это переменные
@@ -93,7 +112,7 @@ export class YtdlpService implements OnModuleInit {
         '--dump-single-json',
         '--no-playlist',
         '--no-warnings',
-        ...JS_RUNTIME_ARGS,
+        ...YOUTUBE_ARGS,
         '--socket-timeout',
         '10',
         url,
@@ -112,6 +131,10 @@ export class YtdlpService implements OnModuleInit {
       });
 
       const data = JSON.parse(stdout);
+
+      if (data.extractor_key === YOUTUBE_EXTRACTOR && data.webpage_url) {
+        await this.saveAnalysis(data.webpage_url, stdout);
+      }
 
       let formats = data.formats || [];
       let directUrl = this.findProgressiveUrl(formats);
@@ -221,6 +244,43 @@ export class YtdlpService implements OnModuleInit {
       const details: string = error.stderr || error.message || '';
       this.logger.error(`❌ Ошибка getVideoInfo: ${this.explainError(details)}`);
       throw new Error(details || 'Видео недоступно или ссылка неверна.');
+    }
+  }
+
+  /**
+   * 1.3️⃣ АНАЛИЗ ДЛЯ ПОВТОРНОГО ИСПОЛЬЗОВАНИЯ
+   *
+   * Повторный разбор ссылки при скачивании (вместе с JS-проверкой) стоит 3-4
+   * секунды. Папка загрузок общая для воркеров, а старые файлы из неё убирает
+   * DownloadsCleanupService.
+   */
+  private analysisPath(url: string): string {
+    const key = createHash('sha256').update(url).digest('hex');
+    return path.resolve(this.downloadsDir, `analysis-${key}.json`);
+  }
+
+  private async saveAnalysis(url: string, json: string): Promise<void> {
+    const target = this.analysisPath(url);
+    const temp = `${target}.${randomUUID()}.tmp`;
+
+    try {
+      // Через rename: другой воркер не должен прочитать недописанный файл
+      await fs.promises.writeFile(temp, json, 'utf8');
+      await fs.promises.rename(temp, target);
+    } catch (error: any) {
+      this.logger.warn(`⚠️ Анализ не сохранён: ${error.message}`);
+    }
+  }
+
+  private async findFreshAnalysis(url: string): Promise<string | null> {
+    const file = this.analysisPath(url);
+
+    try {
+      const { mtimeMs } = await fs.promises.stat(file);
+      return Date.now() - mtimeMs < ANALYSIS_MAX_AGE_MS ? file : null;
+    } catch {
+      // Файла нет — обычный случай для всего, кроме YouTube
+      return null;
     }
   }
 
@@ -355,16 +415,50 @@ export class YtdlpService implements OnModuleInit {
     isAudio: boolean,
     onProgress: (progress: number) => void,
   ): Promise<string> {
+    const analysisFile = await this.findFreshAnalysis(url);
+
+    if (analysisFile) {
+      try {
+        return await this.runDownload(
+          url,
+          formatId,
+          outputPath,
+          isAudio,
+          onProgress,
+          analysisFile,
+        );
+      } catch (error: any) {
+        // Таймаут не повторяем: вторая попытка удвоила бы время в очереди
+        if (error.message !== DOWNLOAD_FAILED_MESSAGE) throw error;
+
+        this.logger.warn(
+          '⚠️ По сохранённому анализу не скачалось — разбираю ссылку заново',
+        );
+        await fs.promises.rm(analysisFile, { force: true });
+      }
+    }
+
+    return this.runDownload(url, formatId, outputPath, isAudio, onProgress);
+  }
+
+  private runDownload(
+    url: string,
+    formatId: string,
+    outputPath: string,
+    isAudio: boolean,
+    onProgress: (progress: number) => void,
+    analysisFile?: string,
+  ): Promise<string> {
     return new Promise((resolve, reject) => {
       this.logger.log(`🚀 Загрузка: ${url} | Format: ${formatId}`);
 
       const outputPathBase = outputPath.replace(/\.(mp4|m4a|webm)$/, '');
 
       const args = [
-        url,
+        ...(analysisFile ? ['--load-info-json', analysisFile] : [url]),
         '--no-playlist',
         '--no-mtime',
-        ...JS_RUNTIME_ARGS,
+        ...YOUTUBE_ARGS,
         '--restrict-filenames',
         '--output',
         `${outputPathBase}.%(ext)s`,
@@ -462,7 +556,7 @@ export class YtdlpService implements OnModuleInit {
           resolve(finalPath);
         } else {
           this.logger.error(`❌ yt-dlp код ошибки: ${code}`);
-          reject(new Error('Ошибка при скачивании файла'));
+          reject(new Error(DOWNLOAD_FAILED_MESSAGE));
         }
       });
 
